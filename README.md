@@ -1,0 +1,55 @@
+# label-autoprint
+
+Email a shipping label, get it printed. A small always-on Linux service that watches a Gmail inbox for
+emails with a trigger word in the subject (default `print`), downloads the attached PDF, crops it to the
+label, rotates and scales it to 4x6, and prints it on a thermal label printer through CUPS.
+
+Built for the Munbyn RW403B (see [munbyn-rw403b-linux-driver](https://github.com/nightlatch-io/munbyn-rw403b-linux-driver)),
+but works with any CUPS printer that takes 4x6 media.
+
+## How it works
+
+- Polls Gmail over IMAP every 60 seconds for unprocessed emails whose subject contains the trigger
+  word (whole word, any case: `Print`, `PRINT label`, `Fwd: print`; not `Fingerprint`).
+- Renders each PDF page, trims white space, turns landscape labels upright, scales to fit 4x6 at
+  203 dpi with a 0.06" margin, and thresholds to pure black and white so barcodes stay crisp.
+  Blank pages are skipped. Labels that are already 4x6 go through the same steps.
+- Sends the result to the printer with `lp`, then tags the email `Label-Printed` in Gmail (and
+  records its Message-ID locally) so nothing prints twice.
+- Keeps a copy of each original and converted PDF in `~/.config/label-autoprint/archive/`.
+
+Needs only Python 3, Pillow and poppler's `pdftoppm`. All three come with Linux Mint and Ubuntu
+desktop installs (`sudo apt install python3-pil poppler-utils` otherwise).
+
+## Setup
+
+1. Turn on 2-Step Verification for the Gmail account, then create an app password at
+   <https://myaccount.google.com/apppasswords>.
+2. Run the installer. It asks for the address, trigger word, optional sender allowlist and the app
+   password (typed hidden), tests the login, and saves the config to
+   `~/.config/label-autoprint/config.ini` with mode 600:
+
+   ```bash
+   ./install.sh
+   ```
+
+The service runs as a systemd user unit and lingering is enabled so it starts at boot without a login.
+
+## Everyday use
+
+```bash
+journalctl --user -u label-autoprint -f                          # watch the log
+python3 ~/.local/share/label-autoprint/label_autoprint.py --preview  # show what would print, change nothing
+python3 label_autoprint.py --convert label.pdf                   # convert a PDF to label-4x6.pdf locally
+python3 ~/.local/share/label-autoprint/setup.py                  # change settings or password
+systemctl --user restart label-autoprint
+```
+
+Optional settings in `config.ini`: `allowed_senders` (comma separated; blank lets anyone print),
+`poll_seconds`, `processed_label`, and under `[printing]`: `printer` (default `Munbyn_RW403B`),
+`margin_in`, `dry_run`.
+
+## Security note
+
+With no `allowed_senders`, anyone who emails the address with the trigger word can print on your
+printer. Only PDF attachments are handled, up to 10 pages and 15 MB each.

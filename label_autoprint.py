@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Watch a Gmail inbox for shipping-label emails and print the PDF on a 4x6 label printer.
+
+Uses only the Python standard library plus Pillow (python3-pil) and poppler's
+pdftoppm, both already on Linux Mint.
+
+Flow, every POLL_SECONDS:
+  1. IMAP search: subject matches, has an attachment, not yet labelled PROCESSED_LABEL.
+  2. For each PDF attachment: render each page, crop to the printed content,
+     rotate to portrait if needed, scale to fit 4x6 at 203 dpi, print with lp.
+  3. Apply the Gmail label PROCESSED_LABEL (and remember the Message-ID locally)
+     so nothing ever prints twice.
+"""
+import configparser
+import email
+import email.policy
+import email.utils
+import hashlib
+import imaplib
+import json
+import logging
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+CONFIG_DIR = Path(os.environ.get("LABEL_AUTOPRINT_CONFIG", Path.home() / ".config" / "label-autoprint"))
+CONFIG_FILE = CONFIG_DIR / "config.ini"
+STATE_FILE = CONFIG_DIR / "printed.json"
+ARCHIVE_DIR = CONFIG_DIR / "archive"
+
+LABEL_W_IN, LABEL_H_IN, DPI = 4.0, 6.0, 203
+MAX_PAGES = 10          # safety cap per PDF
+MAX_PDF_BYTES = 15_000_000
+
+log = logging.getLogger("label-autoprint")
+
+
+def load_config():
+    cp = configparser.ConfigParser(interpolation=None)
+    if not cp.read(CONFIG_FILE):
+        sys.exit(f"No config at {CONFIG_FILE}. Run: python3 ~/claude/label-autoprint/setup.py.")
+    c = cp["gmail"]
+    p = cp["printing"] if cp.has_section("printing") else {}
+    cfg = {
+        "user": c["address"],
+        "password": c["app_password"].replace(" ", ""),
+        "subject": c["subject"],
+        "allowed_senders": [s.strip().lower() for s in c.get("allowed_senders", "").split(",") if s.strip()],
+        "processed_label": c.get("processed_label", "Label-Printed"),
+        "poll_seconds": int(c.get("poll_seconds", "60")),
+        "printer": p.get("printer", "Munbyn_RW403B"),
+        "margin_in": float(p.get("margin_in", "0.06")),
+        "dry_run": p.get("dry_run", "false").lower() == "true",
+    }
+    return cfg
+
+
+def load_state():
+    try:
+        return set(json.loads(STATE_FILE.read_text()))
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
+def save_state(state):
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(state)[-5000:]))
+    tmp.replace(STATE_FILE)
+
+
+# ---------------------------------------------------------------- PDF -> 4x6
+
+def render_pages(pdf_path, workdir, dpi=300):
+    subprocess.run(
+        ["pdftoppm", "-gray", "-r", str(dpi), "-l", str(MAX_PAGES), "-png", str(pdf_path), str(workdir / "page")],
+        check=True, timeout=120,
+    )
+    return sorted(workdir.glob("page*.png"))
+
+
+def page_to_label(png_path, margin_in):
+    """Crop to content, rotate to portrait, fit into a 4x6 canvas at 203 dpi. None if blank."""
+    img = Image.open(png_path).convert("L")
+    # bbox of anything darker than near-white
+    mask = img.point(lambda v: 255 if v < 200 else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return None
+    img = img.crop(bbox)
+    if img.width > img.height:          # landscape content -> portrait label
+        img = img.rotate(90, expand=True)
+    W, H = int(LABEL_W_IN * DPI), int(LABEL_H_IN * DPI)
+    m = int(margin_in * DPI)
+    fitted = ImageOps.contain(img, (W - 2 * m, H - 2 * m), Image.LANCZOS)
+    canvas = Image.new("L", (W, H), 255)
+    canvas.paste(fitted, ((W - fitted.width) // 2, (H - fitted.height) // 2))
+    # hard threshold so barcodes come out crisp on the thermal head
+    return canvas.point(lambda v: 0 if v < 140 else 255).convert("1")
+
+
+def pdf_to_label_pdf(pdf_path, out_path, margin_in):
+    with tempfile.TemporaryDirectory() as td:
+        labels = [l for l in (page_to_label(p, margin_in) for p in render_pages(pdf_path, Path(td))) if l]
+    if not labels:
+        return 0
+    labels[0].save(out_path, "PDF", resolution=DPI, save_all=True, append_images=labels[1:])
+    return len(labels)
+
+
+def print_pdf(path, printer, dry_run):
+    cmd = ["lp", "-d", printer, "-o", "PageSize=w288h432", "-o", "fit-to-page", str(path)]
+    if dry_run:
+        log.info("DRY RUN, would run: %s", shlex.join(cmd))
+        return
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
+    log.info("Sent to printer: %s", out.stdout.strip())
+
+
+# ---------------------------------------------------------------- Gmail
+
+def imap_quote(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def check_once(cfg, state):
+    M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=60)
+    try:
+        M.login(cfg["user"], cfg["password"])
+        M.select("INBOX")
+        raw = f'subject:"{cfg["subject"]}" has:attachment -label:{cfg["processed_label"]} newer_than:7d'
+        typ, data = M.uid("SEARCH", "X-GM-RAW", imap_quote(raw))
+        uids = data[0].split() if typ == "OK" and data and data[0] else []
+        for uid in uids:
+            handle_message(M, uid, cfg, state)
+    finally:
+        try:
+            M.logout()
+        except Exception:
+            pass
+
+
+def handle_message(M, uid, cfg, state):
+    typ, data = M.uid("FETCH", uid, "(BODY.PEEK[])")
+    if typ != "OK" or not data or not isinstance(data[0], tuple):
+        log.warning("Could not fetch uid %s", uid)
+        return
+    msg = email.message_from_bytes(data[0][1], policy=email.policy.default)
+    msg_id = (msg.get("Message-ID") or f"uid-{uid.decode()}").strip()
+    subject = str(msg.get("Subject", ""))
+    sender = email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
+
+    def mark_done():
+        if cfg.get("preview"):
+            log.info("PREVIEW: would mark %r done", subject)
+            return
+        M.uid("STORE", uid, "+X-GM-LABELS", imap_quote(cfg["processed_label"]))
+        state.add(msg_id)
+        save_state(state)
+
+    if msg_id in state:
+        mark_done()
+        return
+    # Whole-word, case-insensitive: "print" matches "Print" / "PRINT label", not "Fingerprint".
+    if not re.search(r"(?<!\w)" + re.escape(cfg["subject"]) + r"(?!\w)", subject, re.I):
+        return
+    if cfg["allowed_senders"] and sender not in cfg["allowed_senders"]:
+        log.warning("Ignoring %r from non-allowed sender %s", subject, sender)
+        mark_done()
+        return
+
+    pdfs = []
+    for part in msg.iter_attachments():
+        name = part.get_filename() or ""
+        if part.get_content_type() == "application/pdf" or name.lower().endswith(".pdf"):
+            payload = part.get_payload(decode=True) or b""
+            if payload.startswith(b"%PDF") and len(payload) <= MAX_PDF_BYTES:
+                pdfs.append((name or "label.pdf", payload))
+    if not pdfs:
+        log.info("No PDF in %r from %s, marking done", subject, sender)
+        mark_done()
+        return
+
+    ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for i, (name, payload) in enumerate(pdfs):
+        h = hashlib.sha1(payload).hexdigest()[:8]
+        src = ARCHIVE_DIR / f"{stamp}-{i}-{h}-original.pdf"
+        out = ARCHIVE_DIR / f"{stamp}-{i}-{h}-4x6.pdf"
+        src.write_bytes(payload)
+        n = pdf_to_label_pdf(src, out, cfg["margin_in"])
+        if n == 0:
+            log.warning("%s: no printable content", name)
+            continue
+        log.info("Printing %s (%d label(s)) from %s, subject %r", name, n, sender, subject)
+        print_pdf(out, cfg["printer"], cfg["dry_run"])
+    mark_done()
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    if len(sys.argv) == 3 and sys.argv[1] == "--convert":
+        # Local test: label_autoprint.py --convert some.pdf  -> some-4x6.pdf
+        src = Path(sys.argv[2])
+        out = src.with_name(src.stem + "-4x6.pdf")
+        print(f"{pdf_to_label_pdf(src, out, 0.06)} label(s) -> {out}")
+        return
+    cfg = load_config()
+    once = "--once" in sys.argv
+    if "--preview" in sys.argv:   # list what would print, touch nothing
+        cfg["dry_run"] = cfg["preview"] = True
+        once = True
+    state = load_state()
+    log.info("Watching %s for subject %r every %ds (printer %s%s)", cfg["user"], cfg["subject"],
+             cfg["poll_seconds"], cfg["printer"], ", DRY RUN" if cfg["dry_run"] else "")
+    backoff = cfg["poll_seconds"]
+    while True:
+        try:
+            check_once(cfg, state)
+            backoff = cfg["poll_seconds"]
+        except imaplib.IMAP4.error as e:
+            log.error("IMAP error: %s", e)
+            backoff = min(backoff * 2, 900)
+        except Exception:
+            log.exception("Unexpected error")
+            backoff = min(backoff * 2, 900)
+        if once:
+            return
+        time.sleep(backoff)
+
+
+if __name__ == "__main__":
+    main()

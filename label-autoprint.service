@@ -1,0 +1,12 @@
+[Unit]
+Description=Print shipping labels emailed to Gmail on the Munbyn 4x6 printer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/label-autoprint/label_autoprint.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
