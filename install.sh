@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
-# Install label-autoprint as an always-on systemd user service.
+# Switch the laptop to v2. v1's files are left exactly as they are; its service is only stopped.
+# To go back:  ./use-v1.sh
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-dest="$HOME/.local/share/label-autoprint"
+dest="$HOME/.local/share/label-autoprint-v2"
+conf="$HOME/.config/label-autoprint-v2"
+v1conf="$HOME/.config/label-autoprint"
+python3 -c "import cups, PIL" || { echo "Missing packages: sudo apt install python3-cups python3-pil"; exit 1; }
 mkdir -p "$dest" "$HOME/.config/systemd/user"
-cp "$here/label_autoprint.py" "$here/setup.py" "$dest/"
-cp "$here/label-autoprint.service" "$HOME/.config/systemd/user/"
-[ -f "$HOME/.config/label-autoprint/config.ini" ] || python3 "$dest/setup.py"
+mkdir -p -m 700 "$conf"
+cp "$here/label_autoprint.py" "$here/confirm.py" "$here/setup.py" "$dest/"
+cp "$here/label-autoprint-v2.service" "$HOME/.config/systemd/user/"
+if [ ! -f "$conf/config.ini" ]; then
+  if [ -f "$v1conf/config.ini" ]; then install -m 600 "$v1conf/config.ini" "$conf/config.ini"
+  else python3 "$dest/setup.py"; fi
+fi
 systemctl --user daemon-reload
-systemctl --user enable --now label-autoprint.service
-loginctl enable-linger "$USER"   # keep running when nobody is logged in
-systemctl --user restart label-autoprint.service
-echo "Installed. Logs: journalctl --user -u label-autoprint -f"
+systemctl --user disable --now label-autoprint.service 2>/dev/null || true
+# v1 is stopped now, so its list of printed emails is final. Gmail's Label-Printed tag guards this too.
+[ -f "$v1conf/printed.json" ] && cp "$v1conf/printed.json" "$conf/printed.json"
+systemctl --user enable label-autoprint-v2.service
+systemctl --user restart label-autoprint-v2.service
+loginctl enable-linger "$USER"
+echo "v2 is running. Logs: journalctl --user -u label-autoprint-v2 -f"

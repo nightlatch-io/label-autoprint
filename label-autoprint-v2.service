@@ -1,0 +1,14 @@
+[Unit]
+Description=Print shipping labels emailed to Gmail on the Munbyn 4x6 printer, with confirmation emails (v2)
+After=network-online.target
+Wants=network-online.target
+# v1 watches the same inbox. systemd stops one when the other starts, so they never both print.
+Conflicts=label-autoprint.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/label-autoprint-v2/label_autoprint.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

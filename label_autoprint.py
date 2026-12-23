@@ -10,6 +10,8 @@ Flow, every POLL_SECONDS:
      rotate to portrait if needed, scale to fit 4x6 at 203 dpi, print with lp.
   3. Apply the Gmail label PROCESSED_LABEL (and remember the Message-ID locally)
      so nothing ever prints twice.
+  4. Once CUPS reports every job for an email completed, email the sender a
+     confirmation (confirm.py). Nothing in this step can stop or repeat a print.
 """
 import configparser
 import email
@@ -30,14 +32,18 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-CONFIG_DIR = Path(os.environ.get("LABEL_AUTOPRINT_CONFIG", Path.home() / ".config" / "label-autoprint"))
+from confirm import Confirmer, should_confirm
+
+CONFIG_DIR = Path(os.environ.get("LABEL_AUTOPRINT_CONFIG", Path.home() / ".config" / "label-autoprint-v2"))
 CONFIG_FILE = CONFIG_DIR / "config.ini"
 STATE_FILE = CONFIG_DIR / "printed.json"
+PENDING_FILE = CONFIG_DIR / "pending-confirmations.json"
 ARCHIVE_DIR = CONFIG_DIR / "archive"
 
 LABEL_W_IN, LABEL_H_IN, DPI = 4.0, 6.0, 203
 MAX_PAGES = 10          # safety cap per PDF
 MAX_PDF_BYTES = 15_000_000
+CONFIRM_CHECK_SECONDS = 5   # how often to look at the printer while a confirmation is waiting
 
 log = logging.getLogger("label-autoprint")
 
@@ -45,9 +51,10 @@ log = logging.getLogger("label-autoprint")
 def load_config():
     cp = configparser.ConfigParser(interpolation=None)
     if not cp.read(CONFIG_FILE):
-        sys.exit(f"No config at {CONFIG_FILE}. Run: python3 ~/claude/label-autoprint/setup.py.")
+        sys.exit(f"No config at {CONFIG_FILE}. Run setup.py first.")
     c = cp["gmail"]
     p = cp["printing"] if cp.has_section("printing") else {}
+    conf = cp["confirmation"] if cp.has_section("confirmation") else {}
     cfg = {
         "user": c["address"],
         "password": c["app_password"].replace(" ", ""),
@@ -58,6 +65,7 @@ def load_config():
         "printer": p.get("printer", "Munbyn_RW403B"),
         "margin_in": float(p.get("margin_in", "0.06")),
         "dry_run": p.get("dry_run", "false").lower() == "true",
+        "confirm": conf.get("enabled", "true").lower() == "true",
     }
     return cfg
 
@@ -115,12 +123,15 @@ def pdf_to_label_pdf(pdf_path, out_path, margin_in):
 
 
 def print_pdf(path, printer, dry_run):
+    """Queue the file. Returns the CUPS job number, or None if unknown or a dry run."""
     cmd = ["lp", "-d", printer, "-o", "PageSize=w288h432", "-o", "fit-to-page", str(path)]
     if dry_run:
         log.info("DRY RUN, would run: %s", shlex.join(cmd))
-        return
+        return None
     out = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
     log.info("Sent to printer: %s", out.stdout.strip())
+    m = re.search(re.escape(printer) + r"-(\d+)", out.stdout)
+    return int(m.group(1)) if m else None
 
 
 # ---------------------------------------------------------------- Gmail
@@ -129,7 +140,7 @@ def imap_quote(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def check_once(cfg, state):
+def check_once(cfg, state, confirmer):
     M = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=60)
     try:
         M.login(cfg["user"], cfg["password"])
@@ -138,7 +149,7 @@ def check_once(cfg, state):
         typ, data = M.uid("SEARCH", "X-GM-RAW", imap_quote(raw))
         uids = data[0].split() if typ == "OK" and data and data[0] else []
         for uid in uids:
-            handle_message(M, uid, cfg, state)
+            handle_message(M, uid, cfg, state, confirmer)
     finally:
         try:
             M.logout()
@@ -146,7 +157,7 @@ def check_once(cfg, state):
             pass
 
 
-def handle_message(M, uid, cfg, state):
+def handle_message(M, uid, cfg, state, confirmer):
     typ, data = M.uid("FETCH", uid, "(BODY.PEEK[])")
     if typ != "OK" or not data or not isinstance(data[0], tuple):
         log.warning("Could not fetch uid %s", uid)
@@ -189,6 +200,7 @@ def handle_message(M, uid, cfg, state):
 
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    jobs, label_count = [], 0
     for i, (name, payload) in enumerate(pdfs):
         h = hashlib.sha1(payload).hexdigest()[:8]
         src = ARCHIVE_DIR / f"{stamp}-{i}-{h}-original.pdf"
@@ -197,10 +209,39 @@ def handle_message(M, uid, cfg, state):
         n = pdf_to_label_pdf(src, out, cfg["margin_in"])
         if n == 0:
             log.warning("%s: no printable content", name)
+            jobs.append(None)
             continue
         log.info("Printing %s (%d label(s)) from %s, subject %r", name, n, sender, subject)
-        print_pdf(out, cfg["printer"], cfg["dry_run"])
+        jobs.append(print_pdf(out, cfg["printer"], cfg["dry_run"]))
+        label_count += n
+
+    if cfg["confirm"] and not cfg["dry_run"]:
+        try:
+            why_not = should_confirm(msg, sender, cfg["user"])
+            if why_not:
+                log.info("No confirmation for %r: %s", subject, why_not)
+            elif None in jobs:
+                log.warning("No confirmation for %r: not every PDF in it was printed", subject)
+            else:
+                # Saved before mark_done and keyed by Message-ID, so a crash here can't lose or double it.
+                confirmer.add(msg_id, sender, subject, jobs, label_count)
+        except Exception:
+            log.exception("Could not queue the confirmation; the label itself was sent to the printer")
     mark_done()
+
+
+def wait_until_next_poll(confirmer, seconds):
+    """Sleep until the next inbox check, sending confirmations as print jobs finish."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            confirmer.settle()
+        except Exception:
+            log.exception("Confirmation error (printing is not affected)")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, CONFIRM_CHECK_SECONDS) if confirmer.pending else left)
 
 
 def main():
@@ -217,12 +258,13 @@ def main():
         cfg["dry_run"] = cfg["preview"] = True
         once = True
     state = load_state()
+    confirmer = Confirmer(cfg, PENDING_FILE)
     log.info("Watching %s for subject %r every %ds (printer %s%s)", cfg["user"], cfg["subject"],
              cfg["poll_seconds"], cfg["printer"], ", DRY RUN" if cfg["dry_run"] else "")
     backoff = cfg["poll_seconds"]
     while True:
         try:
-            check_once(cfg, state)
+            check_once(cfg, state, confirmer)
             backoff = cfg["poll_seconds"]
         except imaplib.IMAP4.error as e:
             log.error("IMAP error: %s", e)
@@ -231,8 +273,10 @@ def main():
             log.exception("Unexpected error")
             backoff = min(backoff * 2, 900)
         if once:
+            if not cfg["dry_run"]:
+                wait_until_next_poll(confirmer, 0)
             return
-        time.sleep(backoff)
+        wait_until_next_poll(confirmer, backoff)
 
 
 if __name__ == "__main__":

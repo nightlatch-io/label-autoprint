@@ -16,10 +16,11 @@ but works with any CUPS printer that takes 4x6 media.
   Blank pages are skipped. Labels that are already 4x6 go through the same steps.
 - Sends the result to the printer with `lp`, then tags the email `Label-Printed` in Gmail (and
   records its Message-ID locally) so nothing prints twice.
-- Keeps a copy of each original and converted PDF in `~/.config/label-autoprint/archive/`.
+- Keeps a copy of each original and converted PDF in `~/.config/label-autoprint-v2/archive/`.
+- Emails the sender a confirmation once CUPS reports the print job completed (v2).
 
-Needs only Python 3, Pillow and poppler's `pdftoppm`. All three come with Linux Mint and Ubuntu
-desktop installs (`sudo apt install python3-pil poppler-utils` otherwise).
+Needs only Python 3, Pillow, pycups and poppler's `pdftoppm`. All of them come with Linux Mint and Ubuntu
+desktop installs (`sudo apt install python3-pil python3-cups poppler-utils` otherwise).
 
 ## Setup
 
@@ -27,7 +28,7 @@ desktop installs (`sudo apt install python3-pil poppler-utils` otherwise).
    <https://myaccount.google.com/apppasswords>.
 2. Run the installer. It asks for the address, trigger word, optional sender allowlist and the app
    password (typed hidden), tests the login, and saves the config to
-   `~/.config/label-autoprint/config.ini` with mode 600:
+   `~/.config/label-autoprint-v2/config.ini` with mode 600:
 
    ```bash
    ./install.sh
@@ -38,16 +39,30 @@ The service runs as a systemd user unit and lingering is enabled so it starts at
 ## Everyday use
 
 ```bash
-journalctl --user -u label-autoprint -f                          # watch the log
-python3 ~/.local/share/label-autoprint/label_autoprint.py --preview  # show what would print, change nothing
+journalctl --user -u label-autoprint-v2 -f                          # watch the log
+python3 ~/.local/share/label-autoprint-v2/label_autoprint.py --preview  # show what would print, change nothing
 python3 label_autoprint.py --convert label.pdf                   # convert a PDF to label-4x6.pdf locally
-python3 ~/.local/share/label-autoprint/setup.py                  # change settings or password
-systemctl --user restart label-autoprint
+python3 ~/.local/share/label-autoprint-v2/setup.py                  # change settings or password
+systemctl --user restart label-autoprint-v2
 ```
 
 Optional settings in `config.ini`: `allowed_senders` (comma separated; blank lets anyone print),
 `poll_seconds`, `processed_label`, and under `[printing]`: `printer` (default `Munbyn_RW403B`),
 `margin_in`, `dry_run`.
+
+## Confirmation emails (v2)
+
+- Sent from the same Gmail account over SMTP, usually within seconds of the job finishing. An email with
+  several PDFs gets one confirmation, after the last one prints.
+- "Completed" is what the printer driver reports to CUPS. It may not notice every paper problem.
+- No confirmation is sent if a job was cancelled or failed, or if a PDF was blank.
+- Automatic mail (auto-replies, mailing lists, no-reply addresses, the inbox itself) still prints but is
+  never answered, and each address gets at most 20 confirmations an hour, so mail loops can't form.
+- If sending fails it is retried for 24 hours. Printing never waits for it.
+- Turn it off with `enabled = false` under `[confirmation]` in `config.ini`.
+
+v2 installs beside v1 with its own folder, config and service. `./install.sh` switches to v2 and
+`./use-v1.sh` switches back; systemd won't run both at once. Tests: `python3 -m unittest`.
 
 ## Security note
 

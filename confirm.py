@@ -1,0 +1,167 @@
+"""Email the sender once their label has printed.
+
+A confirmation is queued when a label goes to the printer and is sent only after
+CUPS reports every job for that email as completed. The queue is a small JSON
+file, so a restart in between loses nothing. Cancelled or failed jobs get no email.
+"""
+import email.message
+import email.utils
+import json
+import logging
+import re
+import smtplib
+import ssl
+import time
+
+log = logging.getLogger("label-autoprint")
+
+SMTP_HOST, SMTP_PORT = "smtp.gmail.com", 465
+MAX_PER_HOUR = 20           # per address; ends any mail loop the header checks miss
+GIVE_UP_AFTER = 24 * 3600   # stop retrying an email that can't be sent
+
+DONE, FAILED, WAITING = "done", "failed", "waiting"
+
+
+def job_outcome(job_id):
+    """Ask CUPS about one job: DONE, FAILED or WAITING (queued, printing, or printer stopped)."""
+    import cups     # python3-cups; imported here so a missing package can't stop printing
+    try:
+        state = cups.Connection().getJobAttributes(job_id, ["job-state"])["job-state"]
+    except cups.IPPError as e:
+        if e.args and e.args[0] == cups.IPP_NOT_FOUND:
+            return FAILED
+        raise
+    if state == cups.IPP_JOB_COMPLETED:
+        return DONE
+    if state in (cups.IPP_JOB_CANCELED, cups.IPP_JOB_ABORTED):
+        return FAILED
+    return WAITING
+
+
+def should_confirm(msg, sender, own_address):
+    """None if this email should get a confirmation, otherwise the reason it shouldn't."""
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", sender):
+        return "no usable sender address"
+    if sender == own_address.lower():
+        return "sent from the label inbox itself"
+    local = sender.split("@")[0]
+    if re.fullmatch(r"(mailer-daemon|postmaster|bounces?|(no|do-?not)[-_.]?reply)([-+_.].*)?", local):
+        return "sender is an automated address"
+    if str(msg.get("Auto-Submitted", "no")).split(";")[0].strip().lower() != "no":
+        return "automatic email"
+    if str(msg.get("Precedence", "")).strip().lower() in ("bulk", "junk", "list", "auto_reply"):
+        return "bulk or automatic email"
+    if msg.get("List-Id") or msg.get("X-Autoreply"):
+        return "mailing list or automatic email"
+    if str(msg.get("Return-Path", "")).strip() == "<>":
+        return "bounce message"
+    return None
+
+
+def build_email(own_address, item, msg_id):
+    n = item["labels"]
+    m = email.message.EmailMessage()
+    m["From"] = email.utils.formataddr(("Label Printer", own_address))
+    m["To"] = item["to"]
+    # Never quote the original subject up here: it holds the trigger word.
+    m["Subject"] = "Your label has printed" if n == 1 else f"Your {n} labels have printed"
+    m["Date"] = email.utils.localtime()
+    m["Message-ID"] = email.utils.make_msgid(domain=own_address.split("@")[1])
+    if re.fullmatch(r"<[^<>\s]+>", msg_id):
+        m["In-Reply-To"] = m["References"] = msg_id
+    m["Auto-Submitted"] = "auto-replied"        # tells other mail systems not to auto-reply
+    m["X-Auto-Response-Suppress"] = "All"       # same, for Outlook/Exchange
+    sent = time.strftime("%b %d at %I:%M %p", time.localtime(item["received"]))
+    m.set_content(
+        f"{'Your label' if n == 1 else f'All {n} of your labels'} finished printing.\n\n"
+        f"Email subject: {' '.join(item['subject'].split())[:200]}\n"
+        f"Sent to the printer: {sent}\n\n"
+        "This is an automatic message.\n")
+    return m
+
+
+def send_email(cfg, message):
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30, context=ssl.create_default_context()) as s:
+        s.login(cfg["user"], cfg["password"])
+        s.send_message(message)
+
+
+def is_permanent(e):
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return False    # a login problem can be fixed; keep the confirmation until it expires
+    if isinstance(e, smtplib.SMTPRecipientsRefused):
+        return all(code >= 500 for code, _ in e.recipients.values())
+    if isinstance(e, smtplib.SMTPResponseException):
+        return e.smtp_code >= 500
+    return isinstance(e, (smtplib.SMTPNotSupportedError, ValueError))
+
+
+class Confirmer:
+    def __init__(self, cfg, path, outcome=job_outcome, send=send_email, clock=time.time):
+        self.cfg, self.path = cfg, path
+        self.outcome, self.send, self.clock = outcome, send, clock
+        self.sent = {}          # address -> times of recent confirmations
+        self.retry_at = 0
+        self.failures = 0
+        try:
+            self.pending = dict(json.loads(path.read_text()))
+        except (FileNotFoundError, ValueError, TypeError):
+            self.pending = {}
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.pending))
+        tmp.replace(self.path)
+
+    def add(self, msg_id, to, subject, jobs, labels):
+        self.pending[msg_id] = {"to": to, "subject": subject, "jobs": jobs, "labels": labels,
+                                "received": self.clock()}
+        self.save()
+
+    def drop(self, msg_id):
+        del self.pending[msg_id]
+        self.save()
+
+    def back_off(self):
+        self.failures += 1
+        self.retry_at = self.clock() + min(30 * 2 ** self.failures, 3600)
+
+    def settle(self):
+        """Send every confirmation whose print jobs have all finished."""
+        if self.clock() < self.retry_at:
+            return
+        for msg_id, item in list(self.pending.items()):
+            try:
+                outcomes = [self.outcome(j) for j in item["jobs"]]
+            except Exception as e:
+                log.warning("Can't read print job status, will try again: %r", e)
+                self.back_off()
+                return
+            if FAILED in outcomes:
+                log.warning("No confirmation to %s: print job %s was cancelled or failed", item["to"], item["jobs"])
+                self.drop(msg_id)
+                continue
+            if WAITING in outcomes:
+                continue
+            now = self.clock()
+            item.setdefault("finished", now)
+            recent = [t for t in self.sent.get(item["to"], []) if now - t < 3600]
+            if len(recent) >= MAX_PER_HOUR:
+                log.warning("No confirmation to %s: already sent %d in the last hour", item["to"], len(recent))
+                self.drop(msg_id)
+                continue
+            try:
+                self.send(self.cfg, build_email(self.cfg["user"], item, msg_id))
+            except Exception as e:
+                if is_permanent(e) or now - item["finished"] > GIVE_UP_AFTER:
+                    log.error("Giving up on confirmation to %s: %r", item["to"], e)
+                    self.drop(msg_id)
+                    continue
+                log.warning("Confirmation to %s not sent, will try again: %r", item["to"], e)
+                self.save()
+                self.back_off()
+                return
+            self.failures = 0
+            self.sent[item["to"]] = recent + [now]
+            self.drop(msg_id)
+            log.info("Confirmation sent to %s (print job %s completed)", item["to"], item["jobs"])

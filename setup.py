@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Interactive setup: writes ~/.config/label-autoprint/config.ini (mode 600) and tests the Gmail login.
+"""Interactive setup: writes ~/.config/label-autoprint-v2/config.ini (mode 600) and tests the Gmail login.
 The app password is typed here on the laptop and never leaves it."""
 import configparser, getpass, imaplib, os, sys
 from pathlib import Path
 
-d = Path.home() / ".config" / "label-autoprint"
+d = Path.home() / ".config" / "label-autoprint-v2"
 d.mkdir(parents=True, exist_ok=True, mode=0o700)
 f = d / "config.ini"
 cp = configparser.ConfigParser(interpolation=None)
@@ -33,6 +33,8 @@ cp["gmail"] = {"address": addr, "app_password": pw, "subject": subject, "allowed
                "processed_label": g.get("processed_label", "Label-Printed"), "poll_seconds": g.get("poll_seconds", "60")}
 if not cp.has_section("printing"):
     cp["printing"] = {"printer": "Munbyn_RW403B", "margin_in": "0.06", "dry_run": "false"}
+if not cp.has_section("confirmation"):
+    cp["confirmation"] = {"enabled": "true"}
 old = os.umask(0o077)
 with open(f, "w") as fh:
     cp.write(fh)
