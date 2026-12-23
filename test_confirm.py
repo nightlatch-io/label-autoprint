@@ -4,7 +4,6 @@ import email.policy
 import io
 import json
 import os
-import re
 import smtplib
 import socketserver
 import ssl
@@ -80,7 +79,11 @@ class Base(unittest.TestCase):
         p = mock.patch.object(la.subprocess, "run", run); p.start(); self.addCleanup(p.stop)
 
     def make(self):
-        return Confirmer(CFG, self.dir / "pending.json", self.outcome, self.send, lambda: self.now)
+        return Confirmer(CFG, self.dir / "pending.json", self.outcome, self.send, lambda: self.now,
+                         lambda f: self.read(f))
+
+    def read(self, f):
+        return [["PAT SAMPLE", "1 TEST ST", "ANYTOWN KS 66002"]]
 
     def outcome(self, j):
         s = self.states.get(j, WAITING)
@@ -117,7 +120,7 @@ class Flow(Base):
         self.assertEqual(self.mail, [])
         self.states[102] = DONE
         self.c.settle()
-        self.assertEqual(self.mail[0]["Subject"], "Your 2 labels have printed")
+        self.assertIn("2 labels printed", self.mail[0].get_content())
 
     def test_cancelled_or_partly_blank_gets_nothing(self):
         self.receive(label_email())
@@ -157,6 +160,33 @@ class Flow(Base):
         self.assertEqual((len(self.lp), self.c.pending), (1, {}))
 
 
+class Addresses(Base):
+    def body(self, **kw):
+        self.receive(label_email(**kw))
+        self.states.update({101: DONE, 102: DONE})
+        self.c.settle()
+        return self.mail[0]
+
+    def test_in_the_email_and_same_conversation(self):
+        m = self.body(subject="Print")
+        self.assertIn("PAT SAMPLE\n1 TEST ST\nANYTOWN KS 66002\n", m.get_content())
+        self.assertEqual((m["Subject"], m["References"]), ("Re: Print", "<abc@example.org>"))
+
+    def test_unreadable_label_is_still_confirmed(self):
+        for bad in (lambda f: [None], lambda f: 1 / 0, lambda f: []):
+            with self.subTest(bad):
+                self.setUp()
+                self.read = bad
+                self.assertIn("couldn't be read", self.body().get_content())
+
+    def test_only_the_unreadable_one_is_flagged(self):
+        answers = iter([[None], [["PAT SAMPLE", "1 TEST ST", "ANYTOWN KS 66002"]]])
+        self.read = lambda f: next(answers)
+        t = self.body(pdfs=2).get_content()
+        self.assertIn("1.\n(The name", t)
+        self.assertIn("2.\nPAT SAMPLE", t)
+
+
 class Loops(Base):
     def test_automatic_mail_prints_but_is_not_confirmed(self):
         cases = [dict(sender=ME), dict(sender="no-reply@shop.example"), dict(sender="donotreply@shop.example"),
@@ -175,7 +205,6 @@ class Loops(Base):
     def test_own_confirmation_cannot_trigger_a_print(self):
         for n in (1, 3):
             m = confirm.build_email(ME, {"to": HER, "subject": "Print", "labels": n, "received": 0}, "<a@b>")
-            self.assertIsNone(re.search(r"(?<!\w)print(?!\w)", m["Subject"], re.I))
             self.assertEqual(list(m.iter_attachments()), [])
             self.assertEqual(m["Auto-Submitted"], "auto-replied")
             self.receive(m)
@@ -274,8 +303,8 @@ class LocalSMTP(Base):
             self.c.settle()
         self.assertEqual(self.c.pending, {})
         self.assertIn(f"rcpt TO:<{HER}>", got)
-        self.assertIn("Subject: Your label has printed", got)
-        self.assertIn("Your label finished printing.", got)
+        self.assertIn("Subject: Re: Print", got)
+        self.assertIn("PAT SAMPLE", got)
 
 
 if __name__ == "__main__":

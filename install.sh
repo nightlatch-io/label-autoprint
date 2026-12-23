@@ -7,9 +7,10 @@ dest="$HOME/.local/share/label-autoprint-v2"
 conf="$HOME/.config/label-autoprint-v2"
 v1conf="$HOME/.config/label-autoprint"
 python3 -c "import cups, PIL" || { echo "Missing packages: sudo apt install python3-cups python3-pil"; exit 1; }
+command -v tesseract >/dev/null || { echo "Missing package: sudo apt install tesseract-ocr"; exit 1; }
 mkdir -p "$dest" "$HOME/.config/systemd/user"
 mkdir -p -m 700 "$conf"
-cp "$here/label_autoprint.py" "$here/confirm.py" "$here/setup.py" "$dest/"
+cp "$here/label_autoprint.py" "$here/confirm.py" "$here/address.py" "$here/setup.py" "$dest/"
 cp "$here/label-autoprint-v2.service" "$HOME/.config/systemd/user/"
 if [ ! -f "$conf/config.ini" ]; then
   if [ -f "$v1conf/config.ini" ]; then install -m 600 "$v1conf/config.ini" "$conf/config.ini"

@@ -3,6 +3,7 @@
 A confirmation is queued when a label goes to the printer and is sent only after
 CUPS reports every job for that email as completed. The queue is a small JSON
 file, so a restart in between loses nothing. Cancelled or failed jobs get no email.
+The email names each label's ship-to address, so a Gmail search for a customer finds it.
 """
 import email.message
 import email.utils
@@ -12,6 +13,8 @@ import re
 import smtplib
 import ssl
 import time
+
+from address import read_addresses
 
 log = logging.getLogger("label-autoprint")
 
@@ -60,11 +63,13 @@ def should_confirm(msg, sender, own_address):
 
 def build_email(own_address, item, msg_id):
     n = item["labels"]
+    original = " ".join(item["subject"].split())[:200]
     m = email.message.EmailMessage()
     m["From"] = email.utils.formataddr(("Label Printer", own_address))
     m["To"] = item["to"]
-    # Never quote the original subject up here: it holds the trigger word.
-    m["Subject"] = "Your label has printed" if n == 1 else f"Your {n} labels have printed"
+    # Gmail only keeps a reply in the same conversation if the subject matches. The trigger word
+    # in it is harmless: this email has no PDF, and only emails with a PDF print anything.
+    m["Subject"] = original if re.match(r"re:", original, re.I) else f"Re: {original}"
     m["Date"] = email.utils.localtime()
     m["Message-ID"] = email.utils.make_msgid(domain=own_address.split("@")[1])
     if re.fullmatch(r"<[^<>\s]+>", msg_id):
@@ -72,10 +77,14 @@ def build_email(own_address, item, msg_id):
     m["Auto-Submitted"] = "auto-replied"        # tells other mail systems not to auto-reply
     m["X-Auto-Response-Suppress"] = "All"       # same, for Outlook/Exchange
     sent = time.strftime("%b %d at %I:%M %p", time.localtime(item["received"]))
+    addresses = item.get("addresses") or [None] * n
+    blocks = ["\n".join(a) if a else "(The name and address on this label couldn't be read.)" for a in addresses]
+    if n > 1:
+        blocks = [f"{i}.\n{b}" for i, b in enumerate(blocks, 1)]
     m.set_content(
-        f"{'Your label' if n == 1 else f'All {n} of your labels'} finished printing.\n\n"
-        f"Email subject: {' '.join(item['subject'].split())[:200]}\n"
-        f"Sent to the printer: {sent}\n\n"
+        f"{'Label printed' if n == 1 else f'{n} labels printed'}:\n\n"
+        + "\n\n".join(blocks) +
+        f"\n\nSent to the printer: {sent}\n\n"
         "This is an automatic message.\n")
     return m
 
@@ -97,9 +106,10 @@ def is_permanent(e):
 
 
 class Confirmer:
-    def __init__(self, cfg, path, outcome=job_outcome, send=send_email, clock=time.time):
+    def __init__(self, cfg, path, outcome=job_outcome, send=send_email, clock=time.time,
+                 read=read_addresses):
         self.cfg, self.path = cfg, path
-        self.outcome, self.send, self.clock = outcome, send, clock
+        self.outcome, self.send, self.clock, self.read = outcome, send, clock, read
         self.sent = {}          # address -> times of recent confirmations
         self.retry_at = 0
         self.failures = 0
@@ -113,14 +123,26 @@ class Confirmer:
         tmp.write_text(json.dumps(self.pending))
         tmp.replace(self.path)
 
-    def add(self, msg_id, to, subject, jobs, labels):
+    def add(self, msg_id, to, subject, jobs, labels, files=()):
         self.pending[msg_id] = {"to": to, "subject": subject, "jobs": jobs, "labels": labels,
+                                "files": [str(f) for f in files],
                                 "received": self.clock()}
         self.save()
 
     def drop(self, msg_id):
         del self.pending[msg_id]
         self.save()
+
+    def addresses(self, item):
+        """Ship-to addresses for every label. A label that can't be read never blocks the email."""
+        found = []
+        for f in item.get("files", []):
+            try:
+                found += self.read(f)
+            except Exception as e:
+                log.warning("Could not read addresses from %s: %r", f, e)
+        # If the count is off, some label is missing and the list would mislead.
+        return found if len(found) == item["labels"] else [None] * item["labels"]
 
     def back_off(self):
         self.failures += 1
@@ -150,6 +172,9 @@ class Confirmer:
                 log.warning("No confirmation to %s: already sent %d in the last hour", item["to"], len(recent))
                 self.drop(msg_id)
                 continue
+            if "addresses" not in item:
+                item["addresses"] = self.addresses(item)
+                log.info("Read %d of %d address(es)", sum(map(bool, item["addresses"])), item["labels"])
             try:
                 self.send(self.cfg, build_email(self.cfg["user"], item, msg_id))
             except Exception as e:

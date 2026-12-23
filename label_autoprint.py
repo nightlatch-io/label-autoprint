@@ -200,7 +200,7 @@ def handle_message(M, uid, cfg, state, confirmer):
 
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    jobs, label_count = [], 0
+    jobs, files, label_count = [], [], 0
     for i, (name, payload) in enumerate(pdfs):
         h = hashlib.sha1(payload).hexdigest()[:8]
         src = ARCHIVE_DIR / f"{stamp}-{i}-{h}-original.pdf"
@@ -213,6 +213,7 @@ def handle_message(M, uid, cfg, state, confirmer):
             continue
         log.info("Printing %s (%d label(s)) from %s, subject %r", name, n, sender, subject)
         jobs.append(print_pdf(out, cfg["printer"], cfg["dry_run"]))
+        files.append(src)
         label_count += n
 
     if cfg["confirm"] and not cfg["dry_run"]:
@@ -224,7 +225,7 @@ def handle_message(M, uid, cfg, state, confirmer):
                 log.warning("No confirmation for %r: not every PDF in it was printed", subject)
             else:
                 # Saved before mark_done and keyed by Message-ID, so a crash here can't lose or double it.
-                confirmer.add(msg_id, sender, subject, jobs, label_count)
+                confirmer.add(msg_id, sender, subject, jobs, label_count, files)
         except Exception:
             log.exception("Could not queue the confirmation; the label itself was sent to the printer")
     mark_done()

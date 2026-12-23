@@ -19,8 +19,8 @@ but works with any CUPS printer that takes 4x6 media.
 - Keeps a copy of each original and converted PDF in `~/.config/label-autoprint-v2/archive/`.
 - Emails the sender a confirmation once CUPS reports the print job completed (v2).
 
-Needs only Python 3, Pillow, pycups and poppler's `pdftoppm`. All of them come with Linux Mint and Ubuntu
-desktop installs (`sudo apt install python3-pil python3-cups poppler-utils` otherwise).
+Needs only Python 3, Pillow, pycups, Tesseract and poppler's `pdftoppm`. All but Tesseract come with Linux Mint and Ubuntu
+desktop installs (`sudo apt install python3-pil python3-cups poppler-utils tesseract-ocr` otherwise).
 
 ## Setup
 
@@ -54,6 +54,11 @@ Optional settings in `config.ini`: `allowed_senders` (comma separated; blank let
 
 - Sent from the same Gmail account over SMTP, usually within seconds of the job finishing. An email with
   several PDFs gets one confirmation, after the last one prints.
+- It lists each label's ship-to name and address, so searching Gmail for a customer shows whether their
+  label was printed. It replies to the original email with the same subject, so Gmail can keep them in one
+  conversation.
+- Addresses are read on this computer: from the PDF's text if it has any, otherwise with Tesseract OCR.
+  US addresses only. If the ship-to can't be read confidently, the email says so instead of guessing.
 - "Completed" is what the printer driver reports to CUPS. It may not notice every paper problem.
 - No confirmation is sent if a job was cancelled or failed, or if a PDF was blank.
 - Automatic mail (auto-replies, mailing lists, no-reply addresses, the inbox itself) still prints but is
