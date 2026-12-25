@@ -9,7 +9,8 @@ but works with any CUPS printer that takes 4x6 media.
 
 ## How it works
 
-- Polls Gmail over IMAP every 60 seconds (at most 2 minutes apart after errors) for unprocessed emails whose subject contains the trigger
+- Gmail announces new mail over IMAP IDLE, so an email is handled within seconds of arriving. As a backup it
+  also polls every 60 seconds (at most 2 minutes apart after errors) for unprocessed emails whose subject contains the trigger
   word (whole word, any case: `Print`, `PRINT label`, `Fwd: print`; not `Fingerprint`).
 - Renders each PDF page, trims white space, turns landscape labels upright, scales to fit 4x6 at
   203 dpi with a 0.06" margin, and thresholds to pure black and white so barcodes stay crisp.

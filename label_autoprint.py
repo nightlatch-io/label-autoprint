@@ -4,7 +4,7 @@
 Uses only the Python standard library plus Pillow (python3-pil) and poppler's
 pdftoppm, both already on Linux Mint.
 
-Flow, every POLL_SECONDS:
+Flow, as soon as Gmail reports new mail (watch.py) and every POLL_SECONDS regardless:
   1. IMAP search: subject matches, has an attachment, not yet labelled PROCESSED_LABEL.
   2. For each PDF attachment: render each page, crop to the printed content,
      rotate to portrait if needed, scale to fit 4x6 at 203 dpi, print with lp.
@@ -34,6 +34,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from confirm import Confirmer, should_confirm
+from watch import Watcher
 
 CONFIG_DIR = Path(os.environ.get("LABEL_AUTOPRINT_CONFIG", Path.home() / ".config" / "label-autoprint-v2"))
 CONFIG_FILE = CONFIG_DIR / "config.ini"
@@ -46,6 +47,7 @@ LABEL_W_IN, LABEL_H_IN, DPI = 4.0, 6.0, 203
 MAX_PAGES = 10          # safety cap per PDF
 MAX_PDF_BYTES = 15_000_000
 MAX_WAIT_SECONDS = 120      # longest wait between inbox checks after errors
+RECHECKS = (2, 5, 15)      # after new mail, in case Gmail's search doesn't list it straight away
 CONFIRM_CHECK_SECONDS = 5   # how often to look at the printer while a confirmation is waiting
 
 log = logging.getLogger("label-autoprint")
@@ -301,8 +303,8 @@ def handle_message(M, uid, cfg, state, confirmer):
     mark_done()
 
 
-def wait_until_next_poll(confirmer, seconds):
-    """Sleep until the next inbox check, sending confirmations as print jobs finish."""
+def wait_until_next_poll(confirmer, seconds, wake):
+    """Sleep until the next inbox check or new mail, sending confirmations as print jobs finish."""
     deadline = time.monotonic() + seconds
     while True:
         try:
@@ -312,7 +314,8 @@ def wait_until_next_poll(confirmer, seconds):
         left = deadline - time.monotonic()
         if left <= 0:
             return
-        time.sleep(min(left, CONFIRM_CHECK_SECONDS) if confirmer.pending else left)
+        if wake.wait(min(left, CONFIRM_CHECK_SECONDS) if confirmer.pending else left):
+            return
 
 
 def main():
@@ -333,7 +336,13 @@ def main():
     log.info("Watching %s for subject %r every %ds (printer %s%s)", cfg["user"], cfg["subject"],
              cfg["poll_seconds"], cfg["printer"], ", DRY RUN" if cfg["dry_run"] else "")
     backoff = cfg["poll_seconds"]
+    watcher, rechecks = Watcher(cfg), []
+    if not once:
+        watcher.start()
     while True:
+        watcher.wake.clear()        # before the check, so mail arriving during it isn't missed
+        if watcher.arrived:
+            watcher.arrived, rechecks = False, list(RECHECKS)
         try:
             check_once(cfg, state, confirmer)
             backoff = cfg["poll_seconds"]
@@ -345,9 +354,9 @@ def main():
             backoff = min(backoff * 2, max(MAX_WAIT_SECONDS, cfg["poll_seconds"]))
         if once:
             if not cfg["dry_run"]:
-                wait_until_next_poll(confirmer, 0)
+                wait_until_next_poll(confirmer, 0, watcher.wake)
             return
-        wait_until_next_poll(confirmer, backoff)
+        wait_until_next_poll(confirmer, rechecks.pop(0) if rechecks else backoff, watcher.wake)
 
 
 if __name__ == "__main__":

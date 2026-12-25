@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from email.message import EmailMessage
 from pathlib import Path
@@ -22,6 +23,7 @@ from PIL import Image, ImageDraw
 import confirm
 import label_autoprint as la
 from confirm import DONE, FAILED, WAITING, Confirmer
+from watch import Watcher
 
 ME, HER = "labels@example.com", "sender@example.org"
 CFG = {"user": ME, "password": "x", "subject": "print", "allowed_senders": [], "confirm": True,
@@ -375,16 +377,96 @@ class NoPdf(Base):
     def test_wait_after_errors_is_capped(self):
         waits = []
 
-        def wait(_, seconds):
+        def wait(_, seconds, wake):
             waits.append(seconds)
             if len(waits) == 6:
                 raise KeyboardInterrupt
         with mock.patch.object(la, "check_once", side_effect=OSError("no network")), \
                 mock.patch.object(la, "wait_until_next_poll", wait), \
+                mock.patch.object(la.Watcher, "start"), \
                 mock.patch.object(la, "load_config", lambda: {**CFG, "poll_seconds": 60}), \
                 mock.patch.object(la.sys, "argv", ["x"]), self.assertRaises(KeyboardInterrupt):
             la.main()
         self.assertEqual(waits, [120] * 6)
+
+
+class FakeIdle:
+    def __init__(self, *lines):
+        self.lines, self.sent, self.closed, self.sock = list(lines), [], False, mock.Mock()
+
+    def login(self, *a): pass
+    def select(self, box, readonly=False): assert readonly
+    def send(self, b): self.sent.append(b)
+    def shutdown(self): self.closed = True
+
+    def readline(self):
+        x = self.lines.pop(0) if self.lines else b""
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+
+class Instant(unittest.TestCase):
+    def watcher(self, *lines, **k):
+        self.M = FakeIdle(*lines)
+        return Watcher(CFG, connect=lambda: self.M, **k)
+
+    def test_new_mail_wakes(self):
+        w = self.watcher(b"+ idling\r\n", b"* 12 EXISTS\r\n", TimeoutError())
+        w.watch()
+        self.assertTrue(w.wake.is_set() and w.arrived and self.M.closed)
+        self.assertEqual(self.M.sent, [b"IDLE1 IDLE\r\n"])
+
+    def test_listening_checks_once_but_other_news_does_not(self):
+        w = self.watcher(b"+ idling\r\n", TimeoutError())
+        w.watch()
+        self.assertEqual((w.wake.is_set(), w.arrived), (True, False))
+        w = self.watcher(b"* 3 FETCH (FLAGS ())\r\n", b"* OK Still here\r\n", b"* 3 EXPUNGE\r\n", TimeoutError())
+        w.watch()
+        self.assertFalse(w.wake.is_set() or w.arrived)
+
+    def test_failures_reconnect_with_growing_capped_waits(self):
+        waits = []
+
+        def sleep(s):
+            waits.append(s)
+            if len(waits) == 7:
+                raise KeyboardInterrupt
+        for last in (b"", b"* BYE\r\n", b"IDLE1 BAD\r\n"):
+            waits.clear()
+            w = self.watcher(sleep=sleep)
+            w.connect = lambda: FakeIdle(last)
+            with self.assertRaises(KeyboardInterrupt):
+                w.run()
+            self.assertEqual(waits, [5, 10, 20, 40, 80, 120, 120])
+
+    def test_new_mail_cuts_the_wait_short(self):
+        c, wake = mock.Mock(pending={}), threading.Event()
+        threading.Timer(0.2, wake.set).start()
+        t = time.monotonic()
+        la.wait_until_next_poll(c, 30, wake)
+        self.assertLess(time.monotonic() - t, 5)
+
+    def test_main_loop_rechecks_after_new_mail_then_returns_to_normal(self):
+        waits, made = [], []
+
+        class W(Watcher):
+            def start(self):
+                made.append(self)
+
+        def wait(_, seconds, wake):
+            waits.append(seconds)
+            if len(waits) == 1:
+                made[0].arrived = True
+                wake.set()
+            if len(waits) == 6:
+                raise KeyboardInterrupt
+        with mock.patch.object(la, "check_once"), mock.patch.object(la, "Watcher", W), \
+                mock.patch.object(la, "wait_until_next_poll", wait), \
+                mock.patch.object(la, "load_config", lambda: {**CFG, "poll_seconds": 60}), \
+                mock.patch.object(la.sys, "argv", ["x"]), self.assertRaises(KeyboardInterrupt):
+            la.main()
+        self.assertEqual(waits, [60, 2, 5, 15, 60, 60])
 
 
 class LocalSMTP(Base):

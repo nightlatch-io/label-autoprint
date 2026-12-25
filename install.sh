@@ -10,7 +10,7 @@ python3 -c "import cups, PIL" || { echo "Missing packages: sudo apt install pyth
 command -v tesseract >/dev/null || { echo "Missing package: sudo apt install tesseract-ocr"; exit 1; }
 mkdir -p "$dest" "$HOME/.config/systemd/user"
 mkdir -p -m 700 "$conf"
-cp "$here/label_autoprint.py" "$here/confirm.py" "$here/address.py" "$here/setup.py" "$dest/"
+cp "$here/label_autoprint.py" "$here/confirm.py" "$here/address.py" "$here/watch.py" "$here/setup.py" "$dest/"
 cp "$here/label-autoprint-v2.service" "$HOME/.config/systemd/user/"
 if [ ! -f "$conf/config.ini" ]; then
   if [ -f "$v1conf/config.ini" ]; then install -m 600 "$v1conf/config.ini" "$conf/config.ini"
@@ -19,7 +19,16 @@ fi
 systemctl --user daemon-reload
 systemctl --user disable --now label-autoprint.service 2>/dev/null || true
 # v1 is stopped now, so its list of printed emails is final. Gmail's Label-Printed tag guards this too.
-[ -f "$v1conf/printed.json" ] && cp "$v1conf/printed.json" "$conf/printed.json"
+# Merged, so updating v2 never loses its own list.
+python3 - "$v1conf/printed.json" "$conf/printed.json" <<'PY'
+import json, pathlib, sys
+old, new = map(pathlib.Path, sys.argv[1:])
+ids = set()
+for f in (old, new):
+    if f.exists():
+        ids |= set(json.loads(f.read_text()))
+new.write_text(json.dumps(sorted(ids)))
+PY
 systemctl --user enable label-autoprint-v2.service
 systemctl --user restart label-autoprint-v2.service
 loginctl enable-linger "$USER"
