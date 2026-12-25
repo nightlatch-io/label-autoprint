@@ -12,6 +12,7 @@ Flow, every POLL_SECONDS:
      so nothing ever prints twice.
   4. Once CUPS reports every job for an email completed, email the sender a
      confirmation (confirm.py). Nothing in this step can stop or repeat a print.
+  5. Emails with the trigger word but no PDF get a reply saying so.
 """
 import configparser
 import email
@@ -38,11 +39,13 @@ CONFIG_DIR = Path(os.environ.get("LABEL_AUTOPRINT_CONFIG", Path.home() / ".confi
 CONFIG_FILE = CONFIG_DIR / "config.ini"
 STATE_FILE = CONFIG_DIR / "printed.json"
 PENDING_FILE = CONFIG_DIR / "pending-confirmations.json"
+NO_PDF_FILE = CONFIG_DIR / "no-pdf-seen.json"
 ARCHIVE_DIR = CONFIG_DIR / "archive"
 
 LABEL_W_IN, LABEL_H_IN, DPI = 4.0, 6.0, 203
 MAX_PAGES = 10          # safety cap per PDF
 MAX_PDF_BYTES = 15_000_000
+MAX_WAIT_SECONDS = 120      # longest wait between inbox checks after errors
 CONFIRM_CHECK_SECONDS = 5   # how often to look at the printer while a confirmation is waiting
 
 log = logging.getLogger("label-autoprint")
@@ -150,11 +153,78 @@ def check_once(cfg, state, confirmer):
         uids = data[0].split() if typ == "OK" and data and data[0] else []
         for uid in uids:
             handle_message(M, uid, cfg, state, confirmer)
+        if cfg["confirm"] and not cfg["dry_run"]:
+            try:
+                check_missing_pdfs(M, cfg, confirmer)
+            except Exception:
+                log.exception("Could not check for emails without a PDF (printing is not affected)")
     finally:
         try:
             M.logout()
         except Exception:
             pass
+
+
+def find_pdfs(msg):
+    pdfs = []
+    for part in msg.iter_attachments():
+        name = part.get_filename() or ""
+        if part.get_content_type() == "application/pdf" or name.lower().endswith(".pdf"):
+            payload = part.get_payload(decode=True) or b""
+            if payload.startswith(b"%PDF") and len(payload) <= MAX_PDF_BYTES:
+                pdfs.append((name or "label.pdf", payload))
+    return pdfs
+
+
+def tell_no_pdf(msg, msg_id, sender, subject, cfg, confirmer):
+    """Reply that there was no PDF. True when there is nothing more to do for this email."""
+    # Stricter than printing: the subject must be just the trigger word, so that newsletters
+    # and strangers who happen to mention it never get a reply.
+    bare = re.sub(r"^(\s*(re|fwd?)\s*:)+", "", subject, flags=re.I).strip()
+    if bare.lower() != cfg["subject"].strip().lower():
+        return True
+    if cfg["allowed_senders"] and sender not in cfg["allowed_senders"]:
+        return True
+    why_not = should_confirm(msg, sender, cfg["user"])
+    if why_not:
+        log.info("No reply about the missing PDF in %r: %s", subject, why_not)
+        return True
+    return confirmer.no_pdf(msg_id, sender, subject)
+
+
+def check_missing_pdfs(M, cfg, confirmer):
+    """The printing search only sees emails with attachments. Answer the ones without."""
+    raw = f'subject:"{cfg["subject"]}" -has:attachment -label:{cfg["processed_label"]} newer_than:2d'
+    typ, data = M.uid("SEARCH", "X-GM-RAW", imap_quote(raw))
+    if typ != "OK":
+        return
+    uids = [u.decode() for u in data[0].split()] if data and data[0] else []
+    try:
+        seen = json.loads(NO_PDF_FILE.read_text())
+    except (FileNotFoundError, ValueError):
+        # First run: emails from before this feature existed are old news, don't answer them.
+        save_seen(uids)
+        return
+    for uid in uids:
+        if uid in seen:
+            continue
+        typ, data = M.uid("FETCH", uid, "(BODY.PEEK[])")
+        if typ != "OK" or not data or not isinstance(data[0], tuple):
+            continue
+        msg = email.message_from_bytes(data[0][1], policy=email.policy.default)
+        if find_pdfs(msg):
+            continue        # Gmail hasn't indexed the attachment yet; the next check prints it
+        msg_id = (msg.get("Message-ID") or f"uid-{uid}").strip()
+        sender = email.utils.parseaddr(str(msg.get("From", "")))[1].lower()
+        if tell_no_pdf(msg, msg_id, sender, str(msg.get("Subject", "")), cfg, confirmer):
+            seen.append(uid)
+            save_seen(seen)
+
+
+def save_seen(uids):
+    tmp = NO_PDF_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(uids[-1000:]))
+    tmp.replace(NO_PDF_FILE)
 
 
 def handle_message(M, uid, cfg, state, confirmer):
@@ -186,14 +256,14 @@ def handle_message(M, uid, cfg, state, confirmer):
         mark_done()
         return
 
-    pdfs = []
-    for part in msg.iter_attachments():
-        name = part.get_filename() or ""
-        if part.get_content_type() == "application/pdf" or name.lower().endswith(".pdf"):
-            payload = part.get_payload(decode=True) or b""
-            if payload.startswith(b"%PDF") and len(payload) <= MAX_PDF_BYTES:
-                pdfs.append((name or "label.pdf", payload))
+    pdfs = find_pdfs(msg)
     if not pdfs:
+        if cfg["confirm"] and not cfg["dry_run"]:
+            try:
+                if not tell_no_pdf(msg, msg_id, sender, subject, cfg, confirmer):
+                    return      # not marked done, so the next check tries the reply again
+            except Exception:
+                log.exception("Could not reply about the missing PDF")
         log.info("No PDF in %r from %s, marking done", subject, sender)
         mark_done()
         return
@@ -269,10 +339,10 @@ def main():
             backoff = cfg["poll_seconds"]
         except imaplib.IMAP4.error as e:
             log.error("IMAP error: %s", e)
-            backoff = min(backoff * 2, 900)
+            backoff = min(backoff * 2, max(MAX_WAIT_SECONDS, cfg["poll_seconds"]))
         except Exception:
             log.exception("Unexpected error")
-            backoff = min(backoff * 2, 900)
+            backoff = min(backoff * 2, max(MAX_WAIT_SECONDS, cfg["poll_seconds"]))
         if once:
             if not cfg["dry_run"]:
                 wait_until_next_poll(confirmer, 0)

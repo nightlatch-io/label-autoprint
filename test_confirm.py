@@ -65,7 +65,8 @@ class Base(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.now, self.states, self.mail, self.send_error = 1_800_000_000, {}, [], None
         self.c = self.make()
-        for name, val in (("STATE_FILE", self.dir / "printed.json"), ("ARCHIVE_DIR", self.dir / "archive")):
+        for name, val in (("STATE_FILE", self.dir / "printed.json"), ("NO_PDF_FILE", self.dir / "seen.json"),
+                          ("ARCHIVE_DIR", self.dir / "archive")):
             p = mock.patch.object(la, name, val); p.start(); self.addCleanup(p.stop)
         self.jobs = iter(range(101, 200))
         self.lp = []
@@ -257,6 +258,133 @@ class Errors(Base):
     def test_damaged_queue_file(self):
         (self.dir / "pending.json").write_text("{oops")
         self.assertEqual(self.make().pending, {})
+
+
+class Inbox:
+    """Stands in for Gmail over a whole check: answers the two searches from a list of emails."""
+    def __init__(self, *msgs):
+        self.msgs = {str(i): m for i, m in enumerate(msgs, 1)}
+        self.done, self.lag = set(), False      # lag: attachment not indexed by Gmail yet
+
+    def login(self, *a): pass
+    def select(self, *a): pass
+    def logout(self): pass
+
+    def uid(self, cmd, *a):
+        if cmd == "SEARCH":
+            want = "-has:attachment" not in a[1]
+            return "OK", [" ".join(u for u, m in self.msgs.items() if u not in self.done
+                                   and (not self.lag and any(m.iter_attachments())) == want).encode()]
+        u = a[0].decode() if isinstance(a[0], bytes) else a[0]
+        if cmd == "STORE":
+            self.done.add(u)
+            return "OK", []
+        return "OK", [(b"1", self.msgs[u].as_bytes())]
+
+
+class NoPdf(Base):
+    def setUp(self):
+        super().setUp()
+        self.state = set()
+        self.box = Inbox()
+        self.check()        # the first run only notes what is already there
+
+    def check(self, cfg=CFG):
+        with mock.patch.object(la.imaplib, "IMAP4_SSL", lambda *a, **k: self.box):
+            la.check_once(cfg, self.state, self.c)
+
+    def add(self, msg):
+        self.box.msgs[str(len(self.box.msgs) + 1)] = msg
+
+    def test_empty_email_is_answered_once(self):
+        self.add(label_email(pdfs=0))
+        self.check(); self.check()
+        self.c = self.make()        # restart
+        self.check()
+        self.assertEqual([m["To"] for m in self.mail], [HER])
+        self.assertIn("no PDF", self.mail[0].get_content())
+        self.assertEqual(self.mail[0]["In-Reply-To"], "<abc@example.org>")
+        self.assertEqual(self.lp, [])
+
+    def test_old_emails_are_not_answered_on_first_run(self):
+        la.NO_PDF_FILE.unlink()
+        self.add(label_email(pdfs=0))
+        self.check(); self.check()
+        self.assertEqual(self.mail, [])
+        self.add(label_email(pdfs=0))
+        self.check()
+        self.assertEqual(len(self.mail), 1)
+
+    def test_resend_with_pdf_prints(self):
+        self.add(label_email(pdfs=0))
+        self.check()
+        m = label_email()
+        m.replace_header("Message-ID", "<two@example.org>")
+        self.add(m)
+        self.check(); self.check()
+        self.assertEqual((len(self.lp), len(self.mail)), (1, 1))
+
+    def test_other_attachment_is_answered(self):
+        m = label_email(pdfs=0)
+        m.add_attachment(b"x", maintype="image", subtype="png", filename="a.png")
+        self.add(m)
+        self.send_error = OSError("down")
+        self.check()
+        self.assertEqual(self.box.done, set())
+        self.send_error = None
+        self.check(); self.check()
+        self.assertEqual((len(self.mail), len(self.box.done)), (1, 1))
+
+    def test_slow_gmail_index_is_not_called_missing(self):
+        self.add(label_email())
+        self.box.lag = True
+        self.check()
+        self.assertEqual((self.mail, self.lp), ([], []))
+        self.box.lag = False
+        self.check()
+        self.assertEqual((self.mail, len(self.lp)), ([], 1))
+
+    def test_who_is_never_answered(self):
+        self.add(label_email(pdfs=0, subject="Big print sale"))
+        self.add(label_email(pdfs=0, sender=ME))
+        self.add(label_email(pdfs=0, sender="noreply@example.org"))
+        self.add(label_email(pdfs=0, Auto_Submitted="auto-replied"))
+        self.check()
+        self.assertEqual(self.mail, [])
+        self.add(label_email(pdfs=0))
+        self.check({**CFG, "confirm": False}); self.check({**CFG, "dry_run": True})
+        self.check({**CFG, "allowed_senders": ["else@example.org"]})
+        self.assertEqual(self.mail, [])
+
+    def test_send_failure_retries_and_never_stops_printing(self):
+        self.add(label_email(pdfs=0))
+        self.add(label_email())
+        self.send_error = OSError("down")
+        self.check()
+        self.assertEqual(len(self.lp), 1)
+        self.send_error = None
+        self.check()
+        self.assertEqual(len(self.mail), 1)
+
+    def test_replies_are_capped(self):
+        for _ in range(confirm.MAX_PER_HOUR + 5):
+            self.add(label_email(pdfs=0))
+        self.check()
+        self.assertEqual(len(self.mail), confirm.MAX_PER_HOUR)
+
+    def test_wait_after_errors_is_capped(self):
+        waits = []
+
+        def wait(_, seconds):
+            waits.append(seconds)
+            if len(waits) == 6:
+                raise KeyboardInterrupt
+        with mock.patch.object(la, "check_once", side_effect=OSError("no network")), \
+                mock.patch.object(la, "wait_until_next_poll", wait), \
+                mock.patch.object(la, "load_config", lambda: {**CFG, "poll_seconds": 60}), \
+                mock.patch.object(la.sys, "argv", ["x"]), self.assertRaises(KeyboardInterrupt):
+            la.main()
+        self.assertEqual(waits, [120] * 6)
 
 
 class LocalSMTP(Base):

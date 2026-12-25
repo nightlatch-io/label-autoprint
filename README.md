@@ -9,7 +9,7 @@ but works with any CUPS printer that takes 4x6 media.
 
 ## How it works
 
-- Polls Gmail over IMAP every 60 seconds for unprocessed emails whose subject contains the trigger
+- Polls Gmail over IMAP every 60 seconds (at most 2 minutes apart after errors) for unprocessed emails whose subject contains the trigger
   word (whole word, any case: `Print`, `PRINT label`, `Fwd: print`; not `Fingerprint`).
 - Renders each PDF page, trims white space, turns landscape labels upright, scales to fit 4x6 at
   203 dpi with a 0.06" margin, and thresholds to pure black and white so barcodes stay crisp.
@@ -64,7 +64,9 @@ Optional settings in `config.ini`: `allowed_senders` (comma separated; blank let
 - Automatic mail (auto-replies, mailing lists, no-reply addresses, the inbox itself) still prints but is
   never answered, and each address gets at most 20 confirmations an hour, so mail loops can't form.
 - If sending fails it is retried for 24 hours. Printing never waits for it.
-- Turn it off with `enabled = false` under `[confirmation]` in `config.ini`.
+- An email whose subject is just the trigger word but that has no PDF (empty, or only a link) gets a reply
+  saying nothing was printed. Same loop protection; these replies count towards the 20 an hour.
+- Turn all of these replies off with `enabled = false` under `[confirmation]` in `config.ini`.
 
 v2 installs beside v1 with its own folder, config and service. `./install.sh` switches to v2 and
 `./use-v1.sh` switches back; systemd won't run both at once. Tests: `python3 -m unittest`.

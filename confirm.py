@@ -61,12 +61,12 @@ def should_confirm(msg, sender, own_address):
     return None
 
 
-def build_email(own_address, item, msg_id):
-    n = item["labels"]
-    original = " ".join(item["subject"].split())[:200]
+def reply_to(own_address, to, subject, msg_id):
+    """An automatic reply with everything but its text."""
+    original = " ".join(subject.split())[:200]
     m = email.message.EmailMessage()
     m["From"] = email.utils.formataddr(("Label Printer", own_address))
-    m["To"] = item["to"]
+    m["To"] = to
     # Gmail only keeps a reply in the same conversation if the subject matches. The trigger word
     # in it is harmless: this email has no PDF, and only emails with a PDF print anything.
     m["Subject"] = original if re.match(r"re:", original, re.I) else f"Re: {original}"
@@ -76,6 +76,12 @@ def build_email(own_address, item, msg_id):
         m["In-Reply-To"] = m["References"] = msg_id
     m["Auto-Submitted"] = "auto-replied"        # tells other mail systems not to auto-reply
     m["X-Auto-Response-Suppress"] = "All"       # same, for Outlook/Exchange
+    return m
+
+
+def build_email(own_address, item, msg_id):
+    n = item["labels"]
+    m = reply_to(own_address, item["to"], item["subject"], msg_id)
     sent = time.strftime("%b %d at %I:%M %p", time.localtime(item["received"]))
     addresses = item.get("addresses") or [None] * n
     blocks = ["\n".join(a) if a else "(The name and address on this label couldn't be read.)" for a in addresses]
@@ -85,6 +91,15 @@ def build_email(own_address, item, msg_id):
         f"{'Label printed' if n == 1 else f'{n} labels printed'}:\n\n"
         + "\n\n".join(blocks) +
         f"\n\nSent to the printer: {sent}\n\n"
+        "This is an automatic message.\n")
+    return m
+
+
+def build_no_pdf_email(own_address, to, subject, msg_id):
+    m = reply_to(own_address, to, subject, msg_id)
+    m.set_content(
+        "Nothing was printed: your email had no PDF attached that could be printed.\n\n"
+        "A link to a label doesn't work. Please send it again with the PDF file itself attached.\n\n"
         "This is an automatic message.\n")
     return m
 
@@ -148,6 +163,28 @@ class Confirmer:
         self.failures += 1
         self.retry_at = self.clock() + min(30 * 2 ** self.failures, 3600)
 
+    def recent(self, to):
+        """Times of the automatic replies sent to this address in the last hour."""
+        return [t for t in self.sent.get(to, []) if self.clock() - t < 3600]
+
+    def no_pdf(self, msg_id, to, subject):
+        """Tell the sender their email had no PDF. False means try again later."""
+        recent = self.recent(to)
+        if len(recent) >= MAX_PER_HOUR:
+            log.warning("No reply to %s: already sent %d in the last hour", to, len(recent))
+            return True
+        try:
+            self.send(self.cfg, build_no_pdf_email(self.cfg["user"], to, subject, msg_id))
+        except Exception as e:
+            if is_permanent(e):
+                log.error("Giving up on the no-PDF reply to %s: %r", to, e)
+                return True
+            log.warning("No-PDF reply to %s not sent, will try again: %r", to, e)
+            return False
+        self.sent[to] = recent + [self.clock()]
+        log.info("Told %s that %r had no PDF", to, subject)
+        return True
+
     def settle(self):
         """Send every confirmation whose print jobs have all finished."""
         if self.clock() < self.retry_at:
@@ -167,7 +204,7 @@ class Confirmer:
                 continue
             now = self.clock()
             item.setdefault("finished", now)
-            recent = [t for t in self.sent.get(item["to"], []) if now - t < 3600]
+            recent = self.recent(item["to"])
             if len(recent) >= MAX_PER_HOUR:
                 log.warning("No confirmation to %s: already sent %d in the last hour", item["to"], len(recent))
                 self.drop(msg_id)
